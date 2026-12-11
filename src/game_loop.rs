@@ -610,7 +610,9 @@ impl Engine {
         let mus = data_dir.mkf("mus.mkf")?;
         let voc = data_dir.mkf("voc.mkf")?;
         let texts = Texts::load(&data_dir)?;
-        let font = Font::load(&data_dir)?;
+        let mut font = Font::load(&data_dir)?;
+        // .slf present -> UTF-8 text paths; else Big5.
+        font.set_slf(texts.is_slf());
         let globals = Globals::init(data_dir)?;
         let video = if headless { None } else { Some(Video::new()?) };
         let audio = if headless || std::env::var_os("RUSTPAL_DISABLE_AUDIO").is_some() {

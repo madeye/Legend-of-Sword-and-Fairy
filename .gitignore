@@ -15,3 +15,8 @@ err.log
 *.mp4
 times.txt
 ffmpeg.log
+
+# Local English localization (PalFans v3.3), not vendored
+m_eng.slf
+pal/m_eng.slf
+*.slf

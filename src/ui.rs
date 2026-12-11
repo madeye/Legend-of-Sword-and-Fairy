@@ -262,9 +262,34 @@ impl Engine {
     // Text drawing (text.c PAL_DrawText / PAL_UnescapeText, ui.c widths).
     // =======================================================================
 
-    /// PAL_UnescapeText: strip the dialog control bytes and `\` escapes while
-    /// keeping Big5 double-byte characters intact.
-    fn unescape_text(text: &[u8]) -> Vec<u8> {
+    /// PAL_UnescapeText: strip controls; Big5 or UTF-8 per mode.
+    fn unescape_text(&self, text: &[u8]) -> Vec<u8> {
+        // Mode from font state, never byte guessing.
+        if self.font.is_slf() {
+            return Self::unescape_text_slf(text);
+        }
+        Self::unescape_text_big5(text)
+    }
+
+    fn unescape_text_slf(text: &[u8]) -> Vec<u8> {
+        let mut out = String::new();
+        let owned = String::from_utf8_lossy(text).into_owned();
+        let mut chars = owned.chars().peekable();
+        while let Some(c) = chars.next() {
+            match c {
+                '-' | '\'' | '@' | '"' | '$' | '~' | ')' | '(' => {}
+                '\\' => {
+                    if let Some(next) = chars.next() {
+                        out.push(next);
+                    }
+                }
+                _ => out.push(c),
+            }
+        }
+        out.into_bytes()
+    }
+
+    fn unescape_text_big5(text: &[u8]) -> Vec<u8> {
         let mut out = Vec::with_capacity(text.len());
         let mut i = 0;
         while i < text.len() {
@@ -318,7 +343,7 @@ impl Engine {
         if pos.0 >= SCREEN_W as i32 {
             return;
         }
-        let unescaped = Self::unescape_text(text);
+        let unescaped = self.unescape_text(text);
         self.font
             .draw_text(&mut self.screen, &unescaped, pos.0, pos.1, color, shadow);
         if update {
@@ -354,7 +379,7 @@ impl Engine {
         let mut r = 0;
         for it in items {
             let raw = self.texts.word(it.num_word as usize);
-            let unescaped = Self::unescape_text(&raw);
+            let unescaped = self.unescape_text(&raw);
             let w = (self.font.text_width(&unescaped) + 8) >> 4;
             if r < w {
                 r = w;
@@ -898,6 +923,9 @@ impl Engine {
     /// (non-dialog only), `$NN` set per-char delay, `~NN` delay-and-end line,
     /// `)`/`(` set waiting icon 1/2, `\` escape next byte.
     fn display_text(&mut self, text: &[u8], mut x: i32, y: i32, is_dialog: bool) -> i32 {
+        if self.font.is_slf() {
+            return self.display_text_slf(text, x, y, is_dialog);
+        }
         let mut i = 0;
         while i < text.len() {
             let b = text[i];
@@ -1047,7 +1075,119 @@ impl Engine {
             }
         }
 
-        *x += if ch.len() == 2 { 16 } else { 8 };
+        *x += if self.font.is_slf() {
+            // Advance by glyph width, not byte length.
+            self.font.text_width(ch)
+        } else if ch.len() == 2 {
+            16
+        } else {
+            8
+        };
+    }
+
+    /// UTF-8 TEXT_DisplayText; `\` escapes one char.
+    fn display_text_slf(&mut self, text: &[u8], mut x: i32, y: i32, is_dialog: bool) -> i32 {
+        let s = String::from_utf8_lossy(text);
+        let chars: Vec<char> = s.chars().collect();
+        let mut i = 0usize;
+        while i < chars.len() {
+            let c = chars[i];
+            match c {
+                '-' | '\'' | '@' | '"' | '$' | '~' | '(' | ')' if c.is_ascii() => match c {
+                    '-' => {
+                        self.ui.current_font_color =
+                            if self.ui.current_font_color == FONT_COLOR_CYAN {
+                                FONT_COLOR_DEFAULT
+                            } else {
+                                FONT_COLOR_CYAN
+                            };
+                        i += 1;
+                    }
+                    '\'' => {
+                        self.ui.current_font_color = if self.ui.current_font_color == FONT_COLOR_RED
+                        {
+                            FONT_COLOR_DEFAULT
+                        } else {
+                            FONT_COLOR_RED
+                        };
+                        i += 1;
+                    }
+                    '@' => {
+                        self.ui.current_font_color =
+                            if self.ui.current_font_color == FONT_COLOR_RED_ALT {
+                                FONT_COLOR_DEFAULT
+                            } else {
+                                FONT_COLOR_RED_ALT
+                            };
+                        i += 1;
+                    }
+                    '"' => {
+                        if !is_dialog {
+                            self.ui.current_font_color =
+                                if self.ui.current_font_color == FONT_COLOR_YELLOW {
+                                    FONT_COLOR_DEFAULT
+                                } else {
+                                    FONT_COLOR_YELLOW
+                                };
+                        }
+                        i += 1;
+                    }
+                    '$' => {
+                        let rest: String = chars[i + 1..].iter().collect();
+                        let v = parse_leading_int(rest.as_bytes());
+                        self.ui.delay_time = (v * 10 / 7) as i32;
+                        i += 3;
+                    }
+                    '~' => {
+                        if self.ui.user_skip {
+                            self.video_update();
+                        }
+                        if !is_dialog {
+                            let rest: String = chars[i + 1..].iter().collect();
+                            let v = parse_leading_int(rest.as_bytes());
+                            self.ui_delay((v * 80 / 7).max(0) as u64);
+                        }
+                        self.ui.current_dialog_line = -1;
+                        self.ui.user_skip = false;
+                        return x;
+                    }
+                    ')' => {
+                        self.ui.icon = 1;
+                        i += 1;
+                    }
+                    '(' => {
+                        self.ui.icon = 2;
+                        i += 1;
+                    }
+                    _ => unreachable!(),
+                },
+                '\\' => {
+                    i += 1;
+                    if i < chars.len() {
+                        let mut buf = [0u8; 4];
+                        let ch_bytes = chars[i].encode_utf8(&mut buf).as_bytes();
+                        let maybe_digit = chars[i].is_ascii_digit();
+                        self.draw_dialog_char(ch_bytes, &mut x, y, is_dialog, maybe_digit);
+                        i += 1;
+                    }
+                    if !is_dialog && !self.ui.user_skip {
+                        self.per_char_delay();
+                    }
+                }
+                _ => {
+                    let mut buf = [0u8; 4];
+                    let ch_bytes = chars[i].encode_utf8(&mut buf).as_bytes();
+                    let maybe_digit = c.is_ascii_digit();
+                    // draw_dialog_char advances by glyph width.
+                    self.draw_dialog_char(ch_bytes, &mut x, y, is_dialog, maybe_digit);
+                    i += 1;
+                    if !is_dialog && !self.ui.user_skip {
+                        self.per_char_delay();
+                    }
+                }
+            }
+        }
+        x
     }
 
     /// The per-character reveal delay and skip check for non-dialog text.
@@ -1102,12 +1242,13 @@ impl Engine {
 
             self.end_dialog();
         } else {
-            // Detect a "name of character" line (ends with a full-width or
-            // half-width colon): full-width colon is Big5 0xA1 0x47.
+            // Speaker-title line ends in ':' (Big5 full-width,
+            // ASCII, or UTF-8 U+FF1A in SLF mode).
             let ends_with_colon = {
                 let l = text.len();
                 (l >= 2 && text[l - 2] == 0xA1 && text[l - 1] == 0x47)
                     || (l >= 1 && text[l - 1] == b':')
+                    || (self.font.is_slf() && text.ends_with("：".as_bytes()))
             };
 
             if self.ui.current_dialog_line == 0
@@ -1240,6 +1381,7 @@ mod tests {
     use crate::game_loop::Engine;
 
     fn engine() -> Engine {
+        std::env::set_var("PAL_MSG_FILE", "off");
         std::env::set_var("PAL_DATA_DIR", concat!(env!("CARGO_MANIFEST_DIR"), "/pal"));
         let mut e = Engine::new(true).expect("headless engine");
         e.ui.auto_confirm = true;
@@ -1256,11 +1398,11 @@ mod tests {
         // Backslash + a Big5 double-byte char (lead 0xAA, trail 0xAC): C copies
         // the whole wchar_t, so BOTH bytes must survive — dropping the trail
         // byte would desync every following lead/trail pair.
-        assert_eq!(Engine::unescape_text(b"\\\xaa\xac"), vec![0xaa, 0xac]);
+        assert_eq!(Engine::unescape_text_big5(b"\\\xaa\xac"), vec![0xaa, 0xac]);
         // Backslash + a single ASCII byte still copies exactly that one byte.
-        assert_eq!(Engine::unescape_text(b"\\A"), b"A".to_vec());
+        assert_eq!(Engine::unescape_text_big5(b"\\A"), b"A".to_vec());
         // A bare (unescaped) Big5 char is preserved as well.
-        assert_eq!(Engine::unescape_text(b"\xaa\xac"), vec![0xaa, 0xac]);
+        assert_eq!(Engine::unescape_text_big5(b"\xaa\xac"), vec![0xaa, 0xac]);
     }
 
     #[test]
@@ -1275,6 +1417,7 @@ mod tests {
         // PAL_InitUI is part of engine startup. A missing call leaves
         // sprite_ui empty, so shop item boxes / menu chrome never draw
         // while BALL.MKF item pictures still blit on the raw scene.
+        std::env::set_var("PAL_MSG_FILE", "off");
         std::env::set_var("PAL_DATA_DIR", concat!(env!("CARGO_MANIFEST_DIR"), "/pal"));
         let e = Engine::new(true).expect("headless engine");
         assert!(
@@ -1337,7 +1480,7 @@ mod tests {
         assert!(nonzero_pixels(&e) > 0);
 
         let escaped = b"-\xaa\xac\xba\x41".to_vec(); // '-' + 状态
-        let out = Engine::unescape_text(&escaped);
+        let out = Engine::unescape_text_big5(&escaped);
         assert_eq!(out, b"\xaa\xac\xba\x41");
     }
 

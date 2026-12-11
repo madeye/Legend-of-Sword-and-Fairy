@@ -2374,6 +2374,38 @@ impl Engine {
     // PAL_RunTriggerScript / PAL_RunAutoScript.
     // =======================================================================
 
+    /// `MESSAGE_GetSpan`: (last-first msg id, entry past the block).
+    fn message_get_span(&self, script_entry: u16) -> (usize, u16) {
+        let entries = &self.globals.game.script_entries;
+        let first = entries[script_entry as usize].operand[0] as i32;
+        let mut last = first;
+        let mut cur = script_entry as usize;
+
+        // Non-continuous next entry ends the block here.
+        if let Some(next) = entries.get(cur + 1) {
+            if next.operation == 0xFFFF && next.operand[0] as i32 != last + 1 {
+                return (0, (cur + 1) as u16);
+            }
+        }
+        let mut beginning = true;
+        loop {
+            let Some(entry) = entries.get(cur) else {
+                break;
+            };
+            let is_msg =
+                entry.operation == 0xFFFF && (beginning || entry.operand[0] as i32 == last + 1);
+            if !is_msg && entry.operation != 0x008E {
+                break;
+            }
+            if entry.operation == 0xFFFF {
+                last = entry.operand[0] as i32;
+            }
+            cur += 1;
+            beginning = false;
+        }
+        ((last - first).max(0) as usize, cur as u16)
+    }
+
     /// `PAL_RunTriggerScript`: run a trigger script; returns the entry point
     /// of the script to save back.
     pub fn run_trigger_script(&mut self, script_entry: u16, event_object_id: u16) -> u16 {
@@ -2573,11 +2605,32 @@ impl Engine {
                     script_entry += 1;
                 }
 
-                // 0xFFFF: print dialog text (DOS: no message file).
+                // 0xFFFF dialog. Big5: one msg/entry. SLF: whole span.
                 0xFFFF => {
-                    let text = self.texts.msg(op[0] as usize);
-                    self.show_dialog_text(&text);
-                    script_entry += 1;
+                    if self.texts.is_slf() {
+                        let (span, next_entry) = self.message_get_span(script_entry);
+                        let first_msg = op[0] as usize;
+                        let mut order = 0usize;
+                        loop {
+                            let i_msg = self.texts.msg_num(first_msg, span, order);
+                            order += 1;
+                            if i_msg < 0 {
+                                break;
+                            } else if i_msg == 0 {
+                                self.clear_dialog(true);
+                                self.restore_screen();
+                                self.video_update();
+                            } else {
+                                let text = self.texts.msg(i_msg as usize);
+                                self.show_dialog_text(&text);
+                            }
+                        }
+                        script_entry = next_entry;
+                    } else {
+                        let text = self.texts.msg(op[0] as usize);
+                        self.show_dialog_text(&text);
+                        script_entry += 1;
+                    }
                 }
 
                 // All other opcodes: interpret.

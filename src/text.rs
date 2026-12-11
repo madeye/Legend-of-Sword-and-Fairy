@@ -28,16 +28,30 @@ pub struct Texts {
     /// stripped (see `parse_word_record`). Always has `nWords` entries, some
     /// possibly empty.
     words: Vec<Vec<u8>>,
-    /// Message `n`'s raw Big5 bytes. Always has `nMsgs` entries.
-    msgs: Vec<Vec<u8>>,
+    /// Message `n`'s raw bytes; `None` = SDLPal NULL line.
+    msgs: Vec<Option<Vec<u8>>>,
+    /// SLF only: `msg_index[sid][span]` = flat numbers for that span.
+    msg_index: Vec<Vec<Vec<i32>>>,
 }
 
 impl Texts {
-    /// Load WORD.DAT and M.MSG from the data dir.
+    /// Load Big5 texts, or an `.slf` localization file when present
+    /// (`PAL_MSG_FILE`, else `m_eng.slf` in the data dir).
     pub fn load(dir: &DataDir) -> io::Result<Texts> {
+        if let Some(slf_name) = slf_candidate(dir) {
+            if let Ok(raw) = dir.read_file(&slf_name) {
+                if let Some(texts) = parse_slf(&raw) {
+                    return Ok(texts);
+                }
+            }
+        }
         let words = load_words(dir)?;
         let msgs = load_msgs(dir)?;
-        Ok(Texts { words, msgs })
+        Ok(Texts {
+            words,
+            msgs: msgs.into_iter().map(Some).collect(),
+            msg_index: Vec::new(),
+        })
     }
 
     /// Word number `n`. Empty (matching `PAL_GetWord`'s `L""` fallback) if
@@ -47,10 +61,187 @@ impl Texts {
     }
 
     /// Message number `n`. Empty (matching `PAL_GetMsg`'s `L""` fallback) if
-    /// out of range.
+    /// out of range or a NULL (`[CLEAR MESSAGE]` / gap) slot.
     pub fn msg(&self, n: usize) -> Vec<u8> {
-        self.msgs.get(n).cloned().unwrap_or_default()
+        self.msgs.get(n).cloned().flatten().unwrap_or_default()
     }
+
+    /// Texts came from an `.slf` file.
+    pub fn is_slf(&self) -> bool {
+        !self.msg_index.is_empty()
+    }
+
+    /// `PAL_GetMsgNum`: 0 = clear marker, -1 = end.
+    pub fn msg_num(&self, index: usize, span: usize, order: usize) -> i32 {
+        self.msg_index
+            .get(index)
+            .and_then(|spans| spans.get(span))
+            .and_then(|lines| lines.get(order))
+            .copied()
+            .unwrap_or(-1)
+    }
+}
+
+/// `PAL_MSG_FILE` wins; else `m_eng.slf`. `load` falls back to Big5
+/// on read/parse failure.
+fn slf_candidate(dir: &DataDir) -> Option<String> {
+    if let Ok(name) = std::env::var("PAL_MSG_FILE") {
+        let name = name.trim();
+        // Empty/`off`/`none` pins Big5 mode (tests, CI with a stray file).
+        if name.is_empty() || name.eq_ignore_ascii_case("off") || name.eq_ignore_ascii_case("none")
+        {
+            return None;
+        }
+        return Some(name.to_string());
+    }
+    if dir.read_file("m_eng.slf").is_ok() {
+        Some("m_eng.slf".to_string())
+    } else {
+        None
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum SlfState {
+    Outside,
+    Dialog,
+    Word,
+    /// Sections this DOS port skips (WIN95-only in SDLPal); consumed
+    /// so their lines are not read as dialog.
+    Ignored,
+}
+
+/// Port of SDLPal `PAL_ReadMessageFile`. Lines flatten from 1;
+/// `[CLEAR MESSAGE]` = slot 0. A block commits only on an END with
+/// `eid >= sid`; earlier ENDs become content (see merge test).
+fn parse_slf(raw: &[u8]) -> Option<Texts> {
+    let text = std::str::from_utf8(raw).ok()?;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+
+    let mut flat: Vec<Option<Vec<u8>>> = vec![None]; // flat 0 unused (clear marker)
+    let mut index: Vec<Vec<Vec<i32>>> = Vec::new();
+    let mut words: Vec<Vec<u8>> = Vec::new();
+    let mut state = SlfState::Outside;
+    let mut cur_sid: i32 = -1;
+    let mut cur_lines: Vec<Option<Vec<u8>>> = Vec::new();
+
+    let commit_block = |sid: i32,
+                        eid: i32,
+                        lines: Vec<Option<Vec<u8>>>,
+                        flat: &mut Vec<Option<Vec<u8>>>,
+                        index: &mut Vec<Vec<Vec<i32>>>| {
+        let sid = sid as usize;
+        let span = (eid as usize) - sid;
+        if index.len() <= sid {
+            index.resize(sid + 1, Vec::new());
+        }
+        if index[sid].len() <= span {
+            index[sid].resize(span + 1, Vec::new());
+        }
+        let mut slots: Vec<i32> = Vec::with_capacity(lines.len());
+        for line in &lines {
+            match line {
+                Some(bytes) => {
+                    flat.push(Some(bytes.clone()));
+                    slots.push((flat.len() - 1) as i32);
+                }
+                None => slots.push(0),
+            }
+        }
+        index[sid][span] = slots;
+    };
+
+    for raw_line in text.split('\n') {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        match state {
+            SlfState::Outside => {
+                if line.is_empty() || line.starts_with('#') {
+                    continue;
+                }
+                if let Some(rest) = line.strip_prefix("[BEGIN MESSAGE]") {
+                    if let Ok(sid) = rest.trim().parse::<i32>() {
+                        state = SlfState::Dialog;
+                        cur_sid = sid;
+                        cur_lines.clear();
+                    }
+                } else if line.starts_with("[BEGIN WORDS]") {
+                    state = SlfState::Word;
+                } else if line.starts_with("[BEGIN DESCRIPTIONS]")
+                    || line.starts_with("[BEGIN SETTING]")
+                    || line.starts_with("[BEGIN CREDITS]")
+                    || line.starts_with("[BEGIN LAYOUT]")
+                {
+                    state = SlfState::Ignored;
+                }
+                // Other lines outside a section: ignored.
+            }
+            SlfState::Dialog => {
+                let end_eid = line
+                    .strip_prefix("[END MESSAGE]")
+                    .and_then(|r| r.trim().parse::<i32>().ok())
+                    .filter(|&eid| eid >= cur_sid);
+                if let Some(eid) = end_eid {
+                    commit_block(
+                        cur_sid,
+                        eid,
+                        std::mem::take(&mut cur_lines),
+                        &mut flat,
+                        &mut index,
+                    );
+                    state = SlfState::Outside;
+                } else if line == "[CLEAR MESSAGE]" {
+                    cur_lines.push(None);
+                } else {
+                    // Invalid/low END lines fall here as content.
+                    cur_lines.push(Some(line.as_bytes().to_vec()));
+                }
+            }
+            SlfState::Word => {
+                if line.starts_with("[END WORDS]") {
+                    state = SlfState::Outside;
+                } else if let Some((k, v)) = parse_slf_kv(line) {
+                    if words.len() <= k {
+                        words.resize(k + 1, Vec::new());
+                    }
+                    words[k] = v.as_bytes().to_vec();
+                }
+            }
+            SlfState::Ignored => {
+                if line.starts_with("[END DESCRIPTIONS]")
+                    || line.starts_with("[END SETTING]")
+                    || line.starts_with("[END CREDITS]")
+                    || line.starts_with("[END LAYOUT]")
+                {
+                    state = SlfState::Outside;
+                }
+            }
+        }
+    }
+
+    if flat.len() <= 1 || words.is_empty() {
+        return None;
+    }
+    // Word count floors at MINIMAL_WORD_COUNT, as in the C.
+    let floor = MINIMAL_WORD_COUNT;
+    if words.len() < floor {
+        words.resize(floor, Vec::new());
+    }
+    Some(Texts {
+        words,
+        msgs: flat,
+        msg_index: index,
+    })
+}
+
+/// `idx=value` on the first `=`; skips blank/`#` lines.
+fn parse_slf_kv(line: &str) -> Option<(usize, &str)> {
+    let line = line.trim_start();
+    if line.is_empty() || line.starts_with('#') {
+        return None;
+    }
+    let eq = line.find('=')?;
+    let idx: usize = line[..eq].trim().parse().ok()?;
+    Some((idx, &line[eq + 1..]))
 }
 
 fn load_words(dir: &DataDir) -> io::Result<Vec<Vec<u8>>> {
@@ -137,7 +328,128 @@ fn load_msgs(dir: &DataDir) -> io::Result<Vec<Vec<u8>>> {
 mod tests {
     use super::*;
 
+    /// Synthetic SLF for span/clear/merge/duplicate/floor rules.
+    const SYNTH_SLF: &str = "\
+[BEGIN SETTING]
+UseISOFont=1
+[END SETTING]
+[BEGIN WORDS]
+0=
+2=Exp
+3=Status
+4=Spell
+[END WORDS]
+[BEGIN MESSAGE] 0
+This door is locked
+[END MESSAGE] 0
+[BEGIN MESSAGE] 318
+Li Xiaoyao:
+$03Hey!It\\'s you, spoiled girl!~50
+[END MESSAGE] 319
+[BEGIN MESSAGE] 350
+Lin Yueru:
+$07*Sigh*~70
+[CLEAR MESSAGE]
+Xiaoyao... how important
+am I to you?~60
+[END MESSAGE] 351
+[BEGIN MESSAGE] 5133
+Lin Yueru:
+$08*Sigh*...
+[END MESSAGE] 4554
+[BEGIN MESSAGE] 5137
+After the dropped block
+[END MESSAGE] 5137
+";
+
+    #[test]
+    fn slf_parses_words_and_floors_count() {
+        let t = parse_slf(SYNTH_SLF.as_bytes()).expect("synthetic slf");
+        assert!(t.is_slf());
+        assert_eq!(t.word(2), b"Exp");
+        assert_eq!(t.word(3), b"Status");
+        assert_eq!(t.words.len(), MINIMAL_WORD_COUNT);
+    }
+
+    #[test]
+    fn slf_span_index_maps_block_lines_in_order() {
+        let t = parse_slf(SYNTH_SLF.as_bytes()).expect("synthetic slf");
+        // Block 318..319 span 1: two lines, flat numbers > 0.
+        let a = t.msg_num(318, 1, 0);
+        let b = t.msg_num(318, 1, 1);
+        assert!(a > 0 && b > a, "a={a} b={b}");
+        assert_eq!(t.msg(a as usize), b"Li Xiaoyao:");
+        assert_eq!(t.msg(b as usize), b"$03Hey!It\\'s you, spoiled girl!~50");
+        // Past the last line: -1 (C terminator), wrong span: -1.
+        assert_eq!(t.msg_num(318, 1, 2), -1);
+        assert_eq!(t.msg_num(318, 7, 0), -1);
+        assert_eq!(t.msg_num(99999, 0, 0), -1);
+    }
+
+    #[test]
+    fn slf_clear_message_is_zero_slot() {
+        let t = parse_slf(SYNTH_SLF.as_bytes()).expect("synthetic slf");
+        assert_eq!(t.msg_num(350, 1, 2), 0);
+        // Neighbours are real lines.
+        assert!(t.msg_num(350, 1, 1) > 0);
+        assert!(t.msg_num(350, 1, 3) > 0);
+    }
+
+    #[test]
+    fn slf_malformed_block_merges_into_next_valid_end() {
+        // END 4554 < sid 5133 does not close; 5137's END is the first
+        // valid one, committing one merged block (span 4) under 5133.
+        let t = parse_slf(SYNTH_SLF.as_bytes()).expect("synthetic slf");
+        assert_eq!(t.msg_num(5133, 0, 0), -1, "span 0 has no entry");
+        let merged_last = t.msg_num(5133, 4, 4);
+        assert!(merged_last > 0, "merged block tail resolves");
+        assert_eq!(t.msg(merged_last as usize), b"After the dropped block");
+        assert_eq!(t.msg_num(5137, 0, 0), -1, "5137 was swallowed");
+        // Dead-block lines in order: 0 title, 1 sigh, 2 invalid END as
+        // text, 3 swallowed BEGIN as text, 4 body. Span 4 holds all five.
+        assert_eq!(t.msg(t.msg_num(5133, 4, 2) as usize), b"[END MESSAGE] 4554");
+        assert_eq!(
+            t.msg(t.msg_num(5133, 4, 3) as usize),
+            b"[BEGIN MESSAGE] 5137"
+        );
+    }
+
+    #[test]
+    fn slf_duplicate_block_overwrites_span() {
+        let dup = "[BEGIN WORDS]\n2=Exp\n[END WORDS]\n\
+[BEGIN MESSAGE] 5\nfirst\n[END MESSAGE] 5\n\
+[BEGIN MESSAGE] 5\nsecond\n[END MESSAGE] 5\n";
+        let t = parse_slf(dup.as_bytes()).expect("dup slf");
+        let n = t.msg_num(5, 0, 0);
+        assert!(n > 0);
+        assert_eq!(t.msg(n as usize), b"second");
+    }
+
+    #[test]
+    fn slf_real_paleng_file_when_present() {
+        // m_eng.slf is not vendored; run only when present.
+        let dir = data();
+        let raw = match dir.read_file("m_eng.slf") {
+            Ok(r) => r,
+            Err(_) => return, // not present: synthetic tests cover rules
+        };
+        let t = parse_slf(&raw).expect("real m_eng.slf parses");
+        assert!(t.is_slf());
+        assert_eq!(t.word(3), b"Status");
+        assert_eq!(t.msg(t.msg_num(0, 0, 0) as usize), b"This door is locked");
+        // Block 318 line 1 anchor.
+        let b = t.msg_num(318, 1, 1);
+        assert!(b > 0);
+        assert_eq!(t.msg(b as usize), b"$03Hey!It\\'s you, spoiled girl!~50");
+        // The malformed 5133 block in the real file drops like SDLPal.
+        assert_eq!(t.msg_num(5133, 0, 0), -1);
+    }
+
     fn data() -> DataDir {
+        // Pin Big5 mode: a developer-local m_eng.slf beside pal/ must
+        // never flip the upstream Big5 assertions. SLF tests parse
+        // synthetic bytes or opt in explicitly.
+        std::env::set_var("PAL_MSG_FILE", "off");
         std::env::set_var("PAL_DATA_DIR", concat!(env!("CARGO_MANIFEST_DIR"), "/pal"));
         DataDir::new().expect("game data dir")
     }
